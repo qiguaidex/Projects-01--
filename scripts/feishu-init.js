@@ -1,18 +1,10 @@
 /**
- * Feishu Setup & Loader v2
+ * Feishu Setup & Loader v3
  * ========================
  * One-stop loader for the Feishu control system.
  *
  * Store credentials in: %USERPROFILE%\.codex\feishu-config.json
- * { "appId": "cli_xxxxxxxxxxxx", "appSecret": "xxxxxxxxxxxxxxxxxxxxxxxxxx" }
- *
- * To get credentials:
- * 1. Visit https://open.feishu.cn/app
- * 2. Create or select an app
- * 3. Go to "Credentials & Basic Info"
- * 4. Copy App ID and App Secret
- * 5. Go to "Permissions", enable: docx, bitable, drive, sheets
- * 6. Publish the app
+ * Supports both tenant tokens and user tokens (OAuth).
  */
 
 var _feishuApiModule = null;
@@ -28,13 +20,9 @@ async function loadFeishuConfig() {
     var raw = await fs.readFile(configPath, 'utf-8');
     return JSON.parse(raw);
   } catch (e) {
-    if (e.code === 'ENOENT') {
-      return null; // File does not exist, normal
-    }
+    if (e.code === 'ENOENT') return null;
     if (e instanceof SyntaxError) {
       nodeRepl.write('[ERR] Feishu config JSON is malformed: ' + e.message);
-      nodeRepl.write('  File: ' + configPath);
-      nodeRepl.write('  Fix the JSON or delete the file and run setupFeishu() again.');
     } else {
       nodeRepl.write('[ERR] Cannot read Feishu config: ' + e.message);
     }
@@ -65,17 +53,20 @@ async function initFeishu(credentials) {
     return null;
   }
 
-  // Cache module imports
+  // Import from skill directory (relative to this file's location)
   if (!_feishuApiModule) {
-    _feishuApiModule = await import('./scripts/feishu-api.js');
+    _feishuApiModule = await import('./feishu-api.js');
   }
   if (!_feishuCmdModule) {
-    _feishuCmdModule = await import('./scripts/feishu-commands.js');
+    _feishuCmdModule = await import('./feishu-commands.js');
   }
 
   var client = new _feishuApiModule.FeishuClient({
     appId: config.appId,
-    appSecret: config.appSecret
+    appSecret: config.appSecret,
+    userAccessToken: config.userAccessToken,
+    userRefreshToken: config.userRefreshToken,
+    refreshExpiry: config.refreshExpiresAt
   });
 
   try {
@@ -95,7 +86,6 @@ async function initFeishu(credentials) {
 
   nodeRepl.write('Feishu initialized.');
   nodeRepl.write('Try: feishuDispatcher.execute("列出我的文档")');
-  nodeRepl.write('     feishuDispatcher.execute("帮助")');
 
   return { client: client, dispatcher: dispatcher, config: config };
 }
@@ -108,8 +98,7 @@ async function setupFeishu(appId, appSecret) {
   return configPath;
 }
 
-// Expose to REPL
-nodeRepl.write('Feishu setup module v2 loaded (with visualization).');
+nodeRepl.write('Feishu setup module v3 loaded.');
 nodeRepl.write('  setupFeishu(appId, appSecret)  - save credentials');
 nodeRepl.write('  initFeishu()                    - initialize client');
 

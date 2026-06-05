@@ -1,5 +1,5 @@
 /**
- * Feishu Command Dispatcher v2
+ * Feishu Command Dispatcher v3
  * ============================
  * Translates natural-language commands into Feishu API operations.
  */
@@ -14,7 +14,19 @@ var FeishuDispatcher = class {
     var cmd = command.trim();
     var m;
 
-    // -- List bitables (must be before generic list) --
+    // -- Replicate article (Playwright screenshot ONLY, interleaved blocks) --
+    m = cmd.match(/(复刻文章|复制文章|搬运文章|转载文章)\s*[：:]?\s*(.+)/i);
+    if (m) {
+      return this._handleReplicateArticle(m[2].trim());
+    }
+
+    // -- Insert image into document (Playwright screenshot ONLY) --
+    m = cmd.match(/(插入图片|上传图片|添加图片)\s*(到)?\s*文档\s*[：:]?\s*(.+)/i);
+    if (m) {
+      return this._handleInsertImage(cmd, m[2].trim());
+    }
+
+    // -- List bitables --
     m = cmd.match(/(多维表格|bitable|表格)\s*(列表|清单|所有)/i);
     if (m) {
       return this._handleListBitables();
@@ -27,7 +39,7 @@ var FeishuDispatcher = class {
     }
 
     // -- Search files --
-    m = cmd.match(/搜索|查找|找.*(文档|文件)\s*[：:]\s*(.+)/i);
+    m = cmd.match(/搜索|查找|找.*(文档|文件)\s*[：:]*\s*(.+)/i);
     if (m) {
       return this._handleSearchFiles(m[2].trim());
     }
@@ -37,31 +49,31 @@ var FeishuDispatcher = class {
     }
 
     // -- Create document --
-    m = cmd.match(/创建|新建|写.*(文档|doc).*[：:]\s*(.+)/i);
+    m = cmd.match(/创建|新建|写.*(文档|doc).*[：:]*\s*(.+)/i);
     if (m) {
       return this._handleCreateDoc(m[2].trim());
     }
 
     // -- Read document content --
-    m = cmd.match(/读取|查看|打开.*(文档|doc)\s*(内容)?\s*[：:]\s*(.+)/i);
+    m = cmd.match(/读取|查看|打开.*(文档|doc)\s*(内容)?\s*[：:]*\s*(.+)/i);
     if (m) {
       return this._handleReadDoc(m[3].trim());
     }
 
-    // -- Bitable: analyze (before read, more specific) --
-    m = cmd.match(/分析|统计.*(多维表格|bitable|表格|数据)\s*[：:]\s*(.+)/i);
+    // -- Bitable: analyze --
+    m = cmd.match(/分析|统计.*(多维表格|bitable|表格|数据)\s*[：:]*\s*(.+)/i);
     if (m) {
       return this._handleAnalyzeBitable(cmd, m[2].trim());
     }
 
     // -- Bitable: read data --
-    m = cmd.match(/读取|获取|拉取|查看.*(多维表格|bitable|表格)\s*(数据|内容|记录)?\s*[：:]\s*(.+)/i);
+    m = cmd.match(/读取|获取|拉取|查看.*(多维表格|bitable|表格)\s*(数据|内容|记录)?\s*[：:]*\s*(.+)/i);
     if (m) {
       return this._handleReadBitable(cmd, m[3].trim());
     }
 
     // -- Bitable: list tables --
-    m = cmd.match(/(多维表格|bitable|表格)\s*(.+?)\s*(的)?(表格|表|字段)/i);
+    m = cmd.match(/(多维表格|bitable|表格)\s*(.+?)\s*(的)?(表|字段)/i);
     if (m) {
       return this._handleListBitableTables(m[2].trim());
     }
@@ -72,30 +84,31 @@ var FeishuDispatcher = class {
       return this._handleAddRecord(cmd, m[2].trim());
     }
 
-        // -- List templates (before generic visualize) --
+    // -- List templates --
     if (cmd.match(/可视化.*模板|图表.*类型|有哪些.*图表/i)) {
       return this._handleListTemplates();
     }
-    // -- Visualize bitable (before generic, more specific) --
-    m = cmd.match(/可视化.*(多维表格|bitable)\s*[：:]*\s*(.+)/i);
+
+    // -- Visualize bitable --
+    m = cmd.match(/可视化\s*(多维表格|bitable)\s*[：:]*\s*(.+)/i);
     if (m) {
       return this._handleVisualizeBitable(m[2].trim());
     }
-    // Visualize: "<token> <token>" pattern (bitable)
     m = cmd.match(/^可视化\s+([a-zA-Z0-9_-]+)\s+([a-zA-Z0-9_-]+)\s*$/i);
     if (m) {
       return this._handleVisualizeBitable(m[1] + ' ' + m[2]);
     }
-    // -- Visualize document (long pattern) --
+
+    // -- Visualize document --
     m = cmd.match(/可视化|生成.*(图表|报告|可视化|分析报告)|制作.*(图表|报表).*(文档|doc|文件)[：:]*\s*(.+)/i);
     if (m) {
       return this._handleVisualizeDoc(m[4] ? m[4].trim() : cmd);
     }
-    // Simpler: "可视化 xxx" (everything else = document)
     m = cmd.match(/^可视化\s+(.+)/i);
     if (m) {
       return this._handleVisualizeDoc(m[1].trim());
     }
+
     // -- Help --
     if (cmd.match(/帮助|help|能做什么|功能/i)) {
       return this._handleHelp();
@@ -105,9 +118,237 @@ var FeishuDispatcher = class {
       action: 'unknown',
       message: '无法理解指令。可用指令：\n' +
                '  列出我的文档 | 搜索文档 <词> | 创建文档 <标题> | 读取文档 <ID>\n' +
-               '  多维表格列表 | 读取表格数据 <AT> <TID> | 分析表格数据 <AT> <TID>',
+               '  多维表格列表 | 读取表格数据 <AT> <TID> | 分析表格数据 <AT> <TID>\n' +
+               '  复刻文章 <URL> | 插入图片到文档 <docId> <图片URL>（仅截图）',
       result: null
     };
+  }
+
+  // ==========================================
+  // Article Replication (Playwright screenshot ONLY + interleaved blocks)
+  // ==========================================
+
+    // Site detection and rules
+  _detectSite(url) {
+    if (/csdn\.net/i.test(url)) return 'CSDN';
+    if (/juejin\.cn/i.test(url)) return 'JUJIN';
+    if (/cnblogs\.com/i.test(url)) return 'BLOGCN';
+    if (/zhihu\.com/i.test(url)) return 'ZHIHU';
+    if (/mp\.weixin\.qq\.com/i.test(url)) return 'WECHAT';
+    return 'GENERIC';
+  }
+
+  _getSiteSelectors(site) {
+    var map = {
+      CSDN:   { article: 'article, #content_views, .article-content', code: 'pre, code', titleRegex: / - CSDN.*/ },
+      JUJIN:  { article: 'article, .markdown-body, main',            code: 'pre',          titleRegex: / - 掘金.*| - juejin.*/i },
+      BLOGCN: { article: '#cnblogs_post_body, .postBody',            code: 'pre, .cnblogs_code', titleRegex: / - .*/ },
+      ZHIHU:  { article: '.Post-RichText, .RichContent-inner',       code: 'pre',          titleRegex: / - 知乎.*/ },
+      WECHAT: { article: '#js_content, .rich_media_content',         code: 'pre',          titleRegex: /$/ },
+      GENERIC:{ article: 'article, main, .content, .post',           code: 'pre, code',    titleRegex: / \| .*| - .*/ }
+    };
+    return map[site] || map.GENERIC;
+  }
+
+  _cleanCode(code, site) {
+    var c = code;
+    if (site === 'JUJIN') c = c.replace(/体验AI代码助手\s*代码解读复制代码/g, '');
+    if (site === 'CSDN')  c = c.replace(/登录后复制/g, '');
+    c = c.replace(/\s*Copy\s*code\s*/gi, '');
+    c = c.replace(/\s*复制代码\s*/g, '');
+    return c.trim();
+  }
+
+  async _handleReplicateArticle(url) {
+    if (!url || !url.startsWith('http')) {
+      return { action: 'replicateArticle', message: '请提供有效的文章URL', result: null };
+    }
+
+    var site = this._detectSite(url);
+    var selectors = this._getSiteSelectors(site);
+    var browser = null;
+
+    try {
+      var pwMod = await import('playwright');
+      browser = await pwMod.chromium.launch({ headless: true });
+      var page = await browser.newPage();
+      await page.goto(url, { waitUntil: 'networkidle', timeout: 60000 });
+
+      // Title
+      var title = await page.title();
+      title = title.replace(selectors.titleRegex, '').trim();
+
+      // Image URLs
+      var imageUrls = await page.evaluate(function(articleSel) {
+        var c = document.querySelector(articleSel);
+        if (!c) return [];
+        return Array.from(c.querySelectorAll('img'))
+          .map(function(img) { return img.src || img.getAttribute('data-src') || ''; })
+          .filter(function(s) { return s.startsWith('http') && !/avatar|icon|logo/i.test(s); });
+      }, selectors.article);
+
+      // Content extraction
+      var extractResult = await page.evaluate(function(articleSel) {
+        var c = document.querySelector(articleSel);
+        if (!c) return '';
+        var imgIdx = 0;
+        var result = [];
+        function process(node) {
+          for (var child = node.firstChild; child; child = child.nextSibling) {
+            if (child.nodeType === 3) { result.push(child.textContent); continue; }
+            if (/^(SCRIPT|STYLE|NOSCRIPT|BUTTON|SVG|PATH)$/.test(child.tagName)) continue;
+            if (child.tagName === 'IMG') { result.push('\n[IMG:' + imgIdx++ + ']\n'); continue; }
+            if (child.tagName === 'PRE' || child.tagName === 'CODE') {
+              result.push('\n[CODE]\n' + child.textContent + '\n[/CODE]\n');
+              continue;
+            }
+            if (/^H[1-6]$/.test(child.tagName)) {
+              var lv = parseInt(child.tagName.charAt(1));
+              result.push('\n[H' + lv + ']' + child.textContent.trim() + '\n');
+              continue;
+            }
+            process(child);
+          }
+        }
+        process(c);
+        return result.join('');
+      }, selectors.article);
+
+      await browser.close();
+      browser = null;
+
+      // Clean code blocks per site rules
+      var self = this;
+      extractResult = extractResult.replace(/\[CODE\]([\s\S]*?)\[\/CODE\]/g, function(m, code) {
+        var cleaned = self._cleanCode(code, site);
+        return cleaned ? '[CODE]\n' + cleaned + '\n[/CODE]' : '';
+      });
+
+      // Parse into blocks
+      var blocks = [];
+      var regex = /\[IMG:(\d+)\]|\[CODE\]([\s\S]*?)\[\/CODE\]|\[H(\d)\]([^\n]+)/g;
+      var lastIdx = 0;
+      var match;
+
+      while ((match = regex.exec(extractResult)) !== null) {
+        if (match.index > lastIdx) {
+          var before = extractResult.substring(lastIdx, match.index).trim();
+          if (before) {
+            var lines = before.split('\n').filter(function(l) { return l.trim(); });
+            for (var i = 0; i < lines.length; i++) {
+              blocks.push({ type: 'text', content: lines[i].trim() });
+            }
+          }
+        }
+        if (match[1] !== undefined) { blocks.push({ type: 'image', idx: parseInt(match[1]) }); }
+        else if (match[2] !== undefined) {
+          var code = match[2].trim().replace(/^[a-z]+\s+/, '');
+          if (code) blocks.push({ type: 'code', content: code });
+        }
+        else if (match[3] !== undefined) {
+          var hl = parseInt(match[3]);
+          var hc = match[4].trim();
+          if (hc) blocks.push({ type: 'heading', level: hl, content: hc });
+        }
+        lastIdx = match.index + match[0].length;
+      }
+      var remaining = extractResult.substring(lastIdx).trim();
+      if (remaining) {
+        var remLines = remaining.split('\n').filter(function(l) { return l.trim(); });
+        for (var r = 0; r < remLines.length; r++) {
+          blocks.push({ type: 'text', content: remLines[r].trim() });
+        }
+      }
+
+      // Create document
+      var doc = await this.api.createDocWithPermission(title || '复刻文章');
+      var docId = doc.document.document_id;
+
+      // Write blocks - interleaved order
+      var headingProps = { 1: 'heading1', 2: 'heading2', 3: 'heading3', 4: 'heading4', 5: 'heading5', 6: 'heading6' };
+      var imagePlaceholders = [];
+      var MAX_BATCH = 50;
+      var batch = [];
+
+      for (var b = 0; b < blocks.length; b++) {
+        var block = blocks[b];
+        var fb = null;
+        if (block.type === 'text') {
+          fb = { block_type: 2, text: { elements: [{ text_run: { content: block.content } }], style: {} } };
+        } else if (block.type === 'code') {
+          fb = { block_type: 14, code: { elements: [{ text_run: { content: block.content } }], style: { language: 1 } } };
+        } else if (block.type === 'image') {
+          fb = { block_type: 27, image: { image_token: '' } };
+        } else if (block.type === 'heading') {
+          var hType = block.level + 2;
+          var hProp = headingProps[block.level] || 'heading1';
+          fb = { block_type: hType };
+          fb[hProp] = { elements: [{ text_run: { content: block.content } }], style: {} };
+        }
+        if (fb) batch.push(fb);
+
+        if (batch.length >= MAX_BATCH || b === blocks.length - 1) {
+          var result = await this.api._post('/docx/v1/documents/' + docId + '/blocks/' + docId + '/children', { children: batch });
+          var children = result.children || [];
+          for (var c = 0; c < children.length; c++) {
+            if (children[c].block_type === 27) imagePlaceholders.push(children[c].block_id);
+          }
+          batch = [];
+        }
+      }
+
+      // Screenshot and fill images
+      browser = await pwMod.chromium.launch({ headless: true });
+      var filledCount = 0;
+      for (var img = 0; img < imagePlaceholders.length && img < imageUrls.length; img++) {
+        try {
+          var imgPage = await browser.newPage();
+          await imgPage.goto(imageUrls[img], { waitUntil: 'networkidle', timeout: 20000 });
+          var imgBuf = await imgPage.screenshot({ type: 'png' });
+          await imgPage.close();
+          await this.api.fillImageBlock(docId, imagePlaceholders[img], imgBuf, 'img_' + (img + 1) + '.png');
+          filledCount++;
+        } catch (e2) {}
+      }
+      await browser.close();
+      browser = null;
+
+      return {
+        action: 'replicateArticle',
+        message: '文章已复刻 [' + site + ']: ' + title + ' (' + blocks.length + '块, ' + filledCount + '/' + imageUrls.length + '图)',
+        result: { docId: docId, url: doc.document.url, title: title, site: site, totalBlocks: blocks.length, imagesFilled: filledCount }
+      };
+    } catch (e) {
+      if (browser) { try { await browser.close(); } catch (e2) {} }
+      return { action: 'replicateArticle', message: '复刻失败: ' + e.message, result: null };
+    }
+  }
+
+  async _handleInsertImage(cmd, params) {
+    var parts = params.split(/\s+/);
+    var docId = parts[0];
+    var imgUrl = parts.slice(1).join(' ');
+
+    if (!docId) {
+      return { action: 'insertImage', message: '请指定: 插入图片到文档 <docId> <图片URL>', result: null };
+    }
+    if (!imgUrl) {
+      return { action: 'insertImage', message: '请指定图片URL（使用Playwright截图获取）', result: null };
+    }
+
+    try {
+      var pwMod = await import('playwright');
+      var browser = await pwMod.chromium.launch({ headless: true });
+      var page = await browser.newPage();
+      await page.goto(imgUrl, { waitUntil: 'networkidle', timeout: 30000 });
+      var imgBuf = await page.screenshot({ type: 'png', fullPage: false });
+      await browser.close();
+      var fileName = 'screenshot_' + Date.now() + '.png';
+      var imgResult = await this.api.uploadDocImage(docId, imgBuf, fileName);
+      return { action: 'insertImage', message: '截图已插入文档 block_id=' + imgResult.block_id, result: imgResult };
+    } catch (e) {
+      return { action: 'insertImage', message: '截图插入失败: ' + e.message, result: null };
+    }
   }
 
   async _handleListFiles(cmd) {
@@ -138,13 +379,13 @@ var FeishuDispatcher = class {
     });
     return {
       action: 'searchFiles',
-      message: '搜索 "' + keyword + '" 找到 ' + list.length + ' 个文件:',
+      message: '搜索 "' + keyword + '" 找到 ' + list.length + ' 个文件',
       result: list
     };
   }
 
   async _handleCreateDoc(title) {
-    var doc = await this.api.createDoc(title);
+    var doc = await this.api.createDocWithPermission(title);
     return {
       action: 'createDoc',
       message: '已创建文档: ' + title,
@@ -190,7 +431,7 @@ var FeishuDispatcher = class {
       var data = await this.api.getBitableData(appToken, tableId);
       return {
         action: 'readBitable',
-        message: '表格 "' + data.tableName + '" 共 ' + data.rowCount + ' 行 ' + data.fields.length + ' 列:',
+        message: '表格 "' + data.tableName + '" 共' + data.rowCount + '行' + data.fields.length + '列',
         result: data
       };
     } catch (e) {
@@ -212,7 +453,7 @@ var FeishuDispatcher = class {
       var analysis = this.api.analyzeData(data.rows, colsToAnalyze);
       return {
         action: 'analyzeBitable',
-        message: '表格 "' + data.tableName + '" 分析完成 (' + data.rowCount + ' 行):',
+        message: '表格 "' + data.tableName + '" 分析完成 (' + data.rowCount + '行):',
         result: { tableName: data.tableName, rowCount: data.rowCount,
                   columns: data.fields.map(function(f) { return f.field_name; }), analysis: analysis }
       };
@@ -228,7 +469,6 @@ var FeishuDispatcher = class {
     if (!tableId) {
       return { action: 'addRecord', message: '请指定: 添加记录 <AppToken> <TableId> 字段1=值1 字段2=值2', result: null };
     }
-    // Parse field=value pairs (split on first = only to preserve = in values)
     var fields = {};
     for (var i = 2; i < parts.length; i++) {
       var eqIdx = parts[i].indexOf('=');
@@ -257,7 +497,7 @@ var FeishuDispatcher = class {
     });
     return {
       action: 'listBitables',
-      message: '找到 ' + list.length + ' 个多维表格:',
+      message: '找到 ' + list.length + ' 个多维表格',
       result: list
     };
   }
@@ -267,52 +507,43 @@ var FeishuDispatcher = class {
       action: 'help',
       message: '飞书 API 可执行操作：\n\n' +
                '文档：\n' +
-               '  列出我的文档          - 列出所有云文档\n' +
-               '  搜索文档 <关键词>     - 按名称搜索\n' +
-               '  创建文档 <标题>       - 创建新文档\n' +
-               '  读取文档 <文档ID>     - 获取文档文本\n\n' +
+               '  列出我的文档              - 列出所有云文档\n' +
+               '  搜索文档 <关键词>         - 按名称搜索\n' +
+               '  创建文档 <标题>           - 创建新文档\n' +
+               '  读取文档 <文档ID>         - 获取文档文本\n' +
+               '  复刻文章 <URL>           - 仅截图复刻文章（禁止直接下载，代码块原位保留）\n' +
+               '  插入图片到文档 <ID> <URL> - 仅截图URL插入（禁止直接下载）\n' +
                '多维表格：\n' +
-               '  多维表格列表          - 列出所有多维表格\n' +
-               '  读取表格数据 <AT> <TID>        - 获取全部数据\n' +
-               '  分析表格数据 <AT> <TID> [列]   - 统计分析\n' +
-               '  添加记录 <AT> <TID> 列=值 ...  - 添加行\n\n' +
+               '  多维表格列表              - 列出所有多维表格\n' +
+               '  读取表格数据 <AT> <TID>    - 获取全部数据\n' +
+               '  分析表格数据 <AT> <TID> [列] - 统计分析\n' +
+               '  添加记录 <AT> <TID> 列=值.. - 添加行\n' +
                'AT=AppToken, TID=TableId（从文件URL获取）\n\n' +
                '可视化：\n' +
-               '  可视化 <文档ID或名称>          - 生成可视化报告\n' +
-               '  可视化 <文档> 用 柱状图/折线图  - 指定图表类型\n' +
-               '  可视化 <AT> <TID>              - 多维表格可视化\n' +
-               '  可视化模板                     - 列出可用图表类型',
+               '  可视化 <文档ID或名称>      - 生成可视化报告\n' +
+               '  可视化 <文档> 用 柱状图/折线图 - 指定图表类型\n' +
+               '  可视化 <AT> <TID>          - 多维表格可视化\n' +
+               '  可视化模板                - 列出可用图表类型',
       result: null
     };
   }
 
   async _handleVisualizeDoc(params) {
-    // params could be a docId or a search term
-    // First try as docId, if it looks like a search term, search files first
     var docId = params.trim();
     var template = 'auto';
 
-    // Check for template specification: "用柱状图 可视化 xxx" or "可视化 xxx 用折线图"
     var tmplMatch = docId.match(/^(.+?)\s+用\s*(.+)$/);
     if (tmplMatch) {
       docId = tmplMatch[1].trim();
-      template = tmplMatch[2].replace(/图|图表/g, '').trim();
-    } else {
-      var tmplMatch2 = docId.match(/用\s*(.+?)\s*可视化/i);
-      if (tmplMatch2) {
-        template = tmplMatch2[1].replace(/图|图表/g, '').trim();
-        docId = docId.replace(tmplMatch2[0], '').trim();
-      }
+      template = tmplMatch[2].replace(/图|图表$/g, '').trim();
     }
 
     if (!docId) {
       return { action: 'visualizeDoc', message: '请指定文档ID或关键词: 可视化 <文档ID 或 搜索词>', result: null };
     }
 
-    // Check if docId looks like a search term (not a token format)
     var isToken = /^[a-zA-Z0-9_-]{10,}$/.test(docId);
     if (!isToken) {
-      // Search for the document first
       try {
         var files = await this.api.searchFiles(docId);
         var items = (files.files || []).filter(function(f) { return f.type === 'doc'; });
@@ -334,7 +565,7 @@ var FeishuDispatcher = class {
 
     try {
       if (!this._visualizer) {
-        var vizMod = await import('./scripts/feishu-viz.js');
+        var vizMod = await import('./feishu-viz.js');
         this._visualizer = new vizMod.FeishuVisualizer(this.api);
       }
       var result = await this._visualizer.visualizeDocument(docId, { template: template });
@@ -354,10 +585,9 @@ var FeishuDispatcher = class {
     var tableId = parts[1];
     var template = 'auto';
 
-    // Check for template in remaining parts
     for (var i = 2; i < parts.length; i++) {
       if (parts[i] === '用' || parts[i] === '模板') {
-        template = parts[i + 1] ? parts[i + 1].replace(/图|图表/g, '') : 'auto';
+        template = parts[i + 1] ? parts[i + 1].replace(/图|图表$/g, '') : 'auto';
         break;
       }
     }
@@ -368,7 +598,7 @@ var FeishuDispatcher = class {
 
     try {
       if (!this._visualizer) {
-        var vizMod = await import('./scripts/feishu-viz.js');
+        var vizMod = await import('./feishu-viz.js');
         this._visualizer = new vizMod.FeishuVisualizer(this.api);
       }
       var result = await this._visualizer.visualizeBitable(appToken, tableId, { template: template });
@@ -384,7 +614,7 @@ var FeishuDispatcher = class {
 
   async _handleListTemplates() {
     if (!this._visualizer) {
-      var vizMod = await import('./scripts/feishu-viz.js');
+      var vizMod = await import('./feishu-viz.js');
       this._visualizer = new vizMod.FeishuVisualizer(this.api);
     }
     var templates = this._visualizer.listTemplates();
