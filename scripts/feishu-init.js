@@ -1,18 +1,28 @@
 /**
- * Feishu Setup & Loader v3
+ * Feishu Setup & Loader v5
  * ========================
- * One-stop loader for the Feishu control system.
+ * 自动初始化飞书客户端，包括 API / OAuth / IM / 命令调度。
  *
- * Store credentials in: %USERPROFILE%\.codex\feishu-config.json
- * Supports both tenant tokens and user tokens (OAuth).
+ * 配置文件: %USERPROFILE%\.codex\feishu-config.json
+ * 
+ * 使用方式:
+ *   await initFeishu()    — 一键初始化全部
+ *   await setupFeishu(appId, appSecret) — 首次设置凭证
  */
 
-var _feishuApiModule = null;
-var _feishuCmdModule = null;
+var _apiModule = null;
+var _cmdModule = null;
+var _imModule = null;
+var _oauthModule = null;
+var _initialized = false;
 
 var fs = await import('fs/promises');
 var path = await import('path');
 var os = await import('os');
+
+// ==========================================
+// Config helpers
+// ==========================================
 
 async function loadFeishuConfig() {
   var configPath = path.join(os.homedir(), '.codex', 'feishu-config.json');
@@ -22,9 +32,9 @@ async function loadFeishuConfig() {
   } catch (e) {
     if (e.code === 'ENOENT') return null;
     if (e instanceof SyntaxError) {
-      nodeRepl.write('[ERR] Feishu config JSON is malformed: ' + e.message);
+      nodeRepl.write('[ERR] Feishu config JSON 格式错误: ' + e.message);
     } else {
-      nodeRepl.write('[ERR] Cannot read Feishu config: ' + e.message);
+      nodeRepl.write('[ERR] 无法读取 Feishu config: ' + e.message);
     }
     return null;
   }
@@ -38,70 +48,170 @@ async function saveFeishuConfig(config) {
   return configPath;
 }
 
+async function updateConfig(updates) {
+  var config = await loadFeishuConfig();
+  if (!config) throw new Error('Config not found. Run setupFeishu() first.');
+  Object.assign(config, updates);
+  await saveFeishuConfig(config);
+  return config;
+}
+
+// ==========================================
+// Main initializer
+// ==========================================
+
 async function initFeishu(credentials) {
+  // 1. Load config
   var config = credentials || await loadFeishuConfig();
 
   if (!config || !config.appId || !config.appSecret) {
-    nodeRepl.write('Feishu credentials not configured.\n');
-    nodeRepl.write('To set up:');
-    nodeRepl.write('  1. Visit https://open.feishu.cn/app');
-    nodeRepl.write('  2. Create app -> Copy App ID + App Secret');
-    nodeRepl.write('  3. Enable permissions: docx, bitable, drive, sheets');
-    nodeRepl.write('  4. Publish the app');
-    nodeRepl.write('  5. Run: await setupFeishu("cli_xxx", "secret_xxx")');
-    nodeRepl.write('  6. Then: await initFeishu()');
+    nodeRepl.write('飞书凭证未配置。\n');
+    nodeRepl.write('设置步骤:');
+    nodeRepl.write('  1. 打开 https://open.feishu.cn/app');
+    nodeRepl.write('  2. 创建应用 → 复制 App ID 和 App Secret');
+    nodeRepl.write('  3. 添加权限: im:message, im:chat, docx, bitable, drive');
+    nodeRepl.write('  4. 发布应用');
+    nodeRepl.write('  5. 运行: await setupFeishu("cli_xxx", "secret_xxx")');
+    nodeRepl.write('  6. 然后: await initFeishu()');
     return null;
   }
 
-  // Import from skill directory (relative to this file's location)
-  if (!_feishuApiModule) {
-    _feishuApiModule = await import('./feishu-api.js');
-  }
-  if (!_feishuCmdModule) {
-    _feishuCmdModule = await import('./feishu-commands.js');
-  }
+  // 2. Import modules (cached)
+  if (!_apiModule)   _apiModule   = await import('./feishu-api.js');
+  if (!_cmdModule)   _cmdModule   = await import('./feishu-commands.js');
+  if (!_imModule)    _imModule    = await import('./feishu-im.js');
+  if (!_oauthModule) _oauthModule = await import('./feishu-oauth.js');
 
-  var client = new _feishuApiModule.FeishuClient({
+  // 3. API client (tenant token)
+  var client = new _apiModule.FeishuClient({
     appId: config.appId,
-    appSecret: config.appSecret,
-    userAccessToken: config.userAccessToken,
-    userRefreshToken: config.userRefreshToken,
-    refreshExpiry: config.refreshExpiresAt
+    appSecret: config.appSecret
   });
 
   try {
     await client.auth();
-    nodeRepl.write('Feishu API connected. Token obtained.');
+    nodeRepl.write('[飞书] 租户 Token 已获取');
   } catch (e) {
-    nodeRepl.write('Feishu auth failed: ' + e.message);
-    nodeRepl.write('Check your App ID and App Secret.');
+    nodeRepl.write('[飞书] 认证失败: ' + e.message);
     return null;
   }
 
-  var dispatcher = new _feishuCmdModule.FeishuDispatcher(client);
+  // 4. Command dispatcher
+  var dispatcher = new _cmdModule.FeishuDispatcher(client);
 
-  globalThis.feishu = client;
+  // 5. OAuth client
+  var oauthClient = new _oauthModule.FeishuOAuthClient({
+    appId: config.appId,
+    appSecret: config.appSecret
+  });
+
+  // 6. IM client (if user token exists)
+  var imClient = null;
+  if (config.userAccessToken) {
+    imClient = new _imModule.FeishuIMClient({
+      appId: config.appId,
+      appSecret: config.appSecret,
+      userAccessToken: config.userAccessToken,
+      userRefreshToken: config.userRefreshToken,
+      chatId: config.imChatId || null
+    });
+    imClient._tokenExpiresAt = config.tokenExpiresAt || 0;
+
+    // Verify & set chat
+    if (imClient.chatId) {
+      try {
+        var chatResult = await imClient.verifyChat();
+        if (chatResult.valid) {
+          nodeRepl.write('[飞书 IM] 群聊: ' + chatResult.name);
+        }
+      } catch (e) {
+        nodeRepl.write('[飞书 IM] 群聊验证失败: ' + e.message);
+      }
+    }
+  }
+
+  // 7. Bind to globalThis
+  globalThis.feishu           = client;
   globalThis.feishuDispatcher = dispatcher;
-  globalThis.feishuConfig = config;
+  globalThis.feishuConfig     = config;
+  globalThis.oauthClient      = oauthClient;
+  globalThis.feishuIM         = imClient;
+  globalThis.initFeishu       = initFeishu;
+  globalThis.setupFeishu      = setupFeishu;
+  globalThis.loadFeishuConfig = loadFeishuConfig;
 
-  nodeRepl.write('Feishu initialized.');
-  nodeRepl.write('Try: feishuDispatcher.execute("列出我的文档")');
+  _initialized = true;
 
-  return { client: client, dispatcher: dispatcher, config: config };
+  // 8. Status report
+  nodeRepl.write('');
+  nodeRepl.write('========================================');
+  nodeRepl.write('飞书初始化完成');
+  nodeRepl.write('========================================');
+  nodeRepl.write('文档操作: feishuDispatcher.execute("列出我的文档")');
+  
+  if (imClient) {
+    if (imClient.chatId) {
+      nodeRepl.write('智能体对话: feishuDispatcher.execute("问智能体 你好")');
+      nodeRepl.write('           feishuIM.chat("问题")');
+    } else {
+      nodeRepl.write('群聊未配置。请手动设置 chatId 后即可使用智能体对话。');
+    }
+  } else {
+    nodeRepl.write('OAuth 未完成: await oauthClient.authorizeAndSave()');
+    nodeRepl.write('授权后重新: await initFeishu()');
+  }
+  nodeRepl.write('========================================');
+
+  return { client, dispatcher, oauthClient, imClient, config };
 }
 
+// ==========================================
+// Setup helper
+// ==========================================
+
 async function setupFeishu(appId, appSecret) {
-  var config = { appId: appId, appSecret: appSecret };
+  var config = { appId, appSecret };
   var configPath = await saveFeishuConfig(config);
-  nodeRepl.write('Config saved to: ' + configPath);
-  nodeRepl.write('Now run: await initFeishu();');
+  nodeRepl.write('凭证已保存: ' + configPath);
+  nodeRepl.write('下一步: await initFeishu()');
   return configPath;
 }
 
-nodeRepl.write('Feishu setup module v3 loaded.');
-nodeRepl.write('  setupFeishu(appId, appSecret)  - save credentials');
-nodeRepl.write('  initFeishu()                    - initialize client');
+// ==========================================
+// Quick OAuth + re-init
+// ==========================================
 
-globalThis.initFeishu = initFeishu;
-globalThis.setupFeishu = setupFeishu;
-globalThis.loadFeishuConfig = loadFeishuConfig;
+async function oauthAndInit() {
+  if (!globalThis.oauthClient) {
+    nodeRepl.write('请先运行 await initFeishu()');
+    return null;
+  }
+  var result = await globalThis.oauthClient.authorizeAndSave();
+  if (result) {
+    nodeRepl.write('OAuth 完成，重新初始化...');
+    return await initFeishu();
+  }
+  return null;
+}
+
+// ==========================================
+// Auto-check: if config exists, try init
+// ==========================================
+
+var existingConfig = await loadFeishuConfig();
+if (existingConfig && existingConfig.appId && existingConfig.appSecret) {
+  nodeRepl.write('[auto] 检测到飞书配置，自动初始化...');
+  try {
+    await initFeishu(existingConfig);
+  } catch (e) {
+    nodeRepl.write('[auto] 自动初始化失败: ' + e.message);
+    nodeRepl.write('[auto] 手动运行 await initFeishu() 重试');
+  }
+} else {
+  nodeRepl.write('飞书未配置。');
+  nodeRepl.write('  await setupFeishu("appId", "appSecret") — 设置凭证');
+  nodeRepl.write('  await initFeishu() — 初始化客户端');
+}
+
+globalThis.oauthAndInit = oauthAndInit;
+globalThis.updateFeishuConfig = updateConfig;

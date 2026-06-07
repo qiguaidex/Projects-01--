@@ -1,7 +1,8 @@
 /**
- * Feishu Command Dispatcher v3
+ * Feishu Command Dispatcher v4
  * ============================
  * Translates natural-language commands into Feishu API operations.
+ * v4: Added Coze agent interaction ("问智能体" etc.)
  */
 
 var FeishuDispatcher = class {
@@ -14,10 +15,24 @@ var FeishuDispatcher = class {
     var cmd = command.trim();
     var m;
 
-    // -- Replicate article (Playwright screenshot ONLY, interleaved blocks) --
-    m = cmd.match(/(复刻文章|复制文章|搬运文章|转载文章)\s*[：:]?\s*(.+)/i);
+    // -- 问智能体 / 调用 Coze / @智能体 --
+    m = cmd.match(/(问智能体|问Coze|问coze|调用智能体|调用Coze|调用coze|@智能体|@Coze|小助手)\s*[：:]?\s*(.+)/i);
     if (m) {
-      return this._handleReplicateArticle(m[2].trim());
+      return this._handleAskAgent(m[2].trim());
+    }
+    m = cmd.match(/^(.+)@(智能体|Coze|小助手)$/i) || cmd.match(/^(.+)\s+@(智能体|Coze|小助手)$/i);
+    if (m) {
+      return this._handleAskAgent(m[1].trim());
+    }
+
+    // -- Replicate article (Playwright screenshot ONLY, interleaved blocks) --
+    m = cmd.match(/(复制文章|转载文章|搬运文章|复刻文章)\s*[：:]?\s*(.+)/i);
+    if (m) {
+      var rest = m[2].trim();
+      var opts = { optimize: true };
+      if (/不优化|无优化|原样/.test(rest)) { opts.optimize = false; rest = rest.replace(/不优化|无优化|原样/g, '').trim(); }
+      if (/深度优化|全优化/.test(rest)) { opts.deepOptimize = true; rest = rest.replace(/深度优化|全优化/g, '').trim(); }
+      return this._handleReplicateArticle(rest, opts);
     }
 
     // -- Insert image into document (Playwright screenshot ONLY) --
@@ -117,18 +132,58 @@ var FeishuDispatcher = class {
     return {
       action: 'unknown',
       message: '无法理解指令。可用指令：\n' +
+               '  问智能体 <问题> | 调用Coze <问题>\n' +
                '  列出我的文档 | 搜索文档 <词> | 创建文档 <标题> | 读取文档 <ID>\n' +
                '  多维表格列表 | 读取表格数据 <AT> <TID> | 分析表格数据 <AT> <TID>\n' +
-               '  复刻文章 <URL> | 插入图片到文档 <docId> <图片URL>（仅截图）',
+               '  复制文章 <URL> | 插入图片到文档 <docId> <图片URL>（仅截图）',
       result: null
     };
+  }
+
+  // ==========================================
+  // Agent Interaction
+  // ==========================================
+
+  async _handleAskAgent(question) {
+    var im = globalThis.feishuIM;
+    if (!im) {
+      return {
+        action: 'askAgent',
+        message: 'IM 客户端未初始化。请先完成 OAuth 授权：\n' +
+                 '  1. await oauthClient.authorizeAndSave()\n' +
+                 '  2. 重新 await initFeishu()\n' +
+                 '  3. 再试',
+        result: null
+      };
+    }
+    try {
+      var result = await im.chat(question, { timeout: 90000 });
+      if (result.success) {
+        return {
+          action: 'askAgent',
+          message: '智能体回复:\n' + result.answer,
+          result: result
+        };
+      } else {
+        return {
+          action: 'askAgent',
+          message: '智能体未回复: ' + (result.error || '超时'),
+          result: result
+        };
+      }
+    } catch (e) {
+      return {
+        action: 'askAgent',
+        message: '智能体调用失败: ' + e.message,
+        result: null
+      };
+    }
   }
 
   // ==========================================
   // Article Replication (Playwright screenshot ONLY + interleaved blocks)
   // ==========================================
 
-    // Site detection and rules
   _detectSite(url) {
     if (/csdn\.net/i.test(url)) return 'CSDN';
     if (/juejin\.cn/i.test(url)) return 'JUJIN';
@@ -159,11 +214,77 @@ var FeishuDispatcher = class {
     return c.trim();
   }
 
-  async _handleReplicateArticle(url) {
+  _cleanNoise(text, site) {
+    var c = text;
+    c = c.replace(/\u5173\u6ce8\s*\u4e3e\u62a5[\s\S]*?(?=\n\n|$)/g, '');
+    c = c.replace(/^\s*\d+\s*$/gm, '');
+    c = c.replace(/^\s*\u9605\u8bfb\s*\d+\s*(\u5206\u949f)?\s*$/gim, '');
+    c = c.replace(/^\s*\d{1,3}(,\d{3})*\s*\u9605\u8bfb\s*$/gim, '');
+    c = c.replace(/^\s*\u5173\u6ce8\s*$/gim, '');
+    c = c.replace(/^\s*\u4e3e\u62a5\s*$/gim, '');
+    c = c.replace(/\u4e00\u952e\u4e09\u8fde|\u70b9\u8d5e\s*\u6536\u85cf/g, '');
+    c = c.replace(/^\n{3,}/gm, '\n\n');
+    return c.trim();
+  }
+
+  _normalizeWhitespace(text) {
+    return text
+      .replace(/[ \t]+/g, ' ')
+      .replace(/\n{3,}/g, '\n\n')
+      .replace(/^\s+|\s+$/g, '')
+      .replace(/([\u3002\uff01\uff1f])\s*\n/g, '$1\n\n')
+      .trim();
+  }
+
+  _optimizeContent(text) {
+    var c = text;
+    c = c.replace(/([\u4e00-\u9fff])([A-Za-z0-9])/g, '$1 $2');
+    c = c.replace(/([A-Za-z0-9])([\u4e00-\u9fff])/g, '$1 $2');
+    c = c.replace(/\uff01{2,}/g, '\uff01');
+    c = c.replace(/\uff1f{2,}/g, '\uff1f');
+    c = c.replace(/\.{4,}/g, '\u2026\u2026');
+    c = c.replace(/\u3002{2,}/g, '\u2026\u2026');
+    c = c.replace(/\.{3}/g, '\u2026');
+    return c;
+  }
+
+  _detectCodeLang(code) {
+    var fl = code.split('\n')[0].trim().toLowerCase();
+    if (/^(npm|yarn|pnpm|node|git|ls|cd|mkdir|rm|cp|mv|chmod|curl|brew)\b/.test(fl)) return 1;
+    if (/^(import |from |export |const |let |var |function |class |async |await )/.test(fl)) return 2;
+    if (/^(def |class |import |from |print|if __name__)/.test(fl)) return 3;
+    if (/^(SELECT|INSERT|UPDATE|DELETE|CREATE)\b/i.test(fl)) return 4;
+    if (/^[\{\[]/.test(fl)) return 5;
+    if (/^[<#]/.test(fl)) return 7;
+    return 1;
+  }
+
+  _normalizeHeadings(blocks) {
+    var prev = 0;
+    for (var i = 0; i < blocks.length; i++) {
+      if (blocks[i].type === 'heading') {
+        if (blocks[i].level > prev + 1 && prev > 0) blocks[i].level = prev + 1;
+        prev = blocks[i].level;
+      }
+    }
+    return blocks;
+  }
+
+  _deduplicateBlocks(blocks) {
+    var r = [];
+    for (var i = 0; i < blocks.length; i++) {
+      if (i > 0 && blocks[i].type === blocks[i-1].type && blocks[i].content === blocks[i-1].content) continue;
+      r.push(blocks[i]);
+    }
+    return r;
+  }
+
+  async _handleReplicateArticle(url, opts) {
     if (!url || !url.startsWith('http')) {
       return { action: 'replicateArticle', message: '请提供有效的文章URL', result: null };
     }
 
+    opts = opts || { optimize: true };
     var site = this._detectSite(url);
     var selectors = this._getSiteSelectors(site);
     var browser = null;
@@ -174,11 +295,9 @@ var FeishuDispatcher = class {
       var page = await browser.newPage();
       await page.goto(url, { waitUntil: 'networkidle', timeout: 60000 });
 
-      // Title
       var title = await page.title();
       title = title.replace(selectors.titleRegex, '').trim();
 
-      // Image URLs
       var imageUrls = await page.evaluate(function(articleSel) {
         var c = document.querySelector(articleSel);
         if (!c) return [];
@@ -187,7 +306,6 @@ var FeishuDispatcher = class {
           .filter(function(s) { return s.startsWith('http') && !/avatar|icon|logo/i.test(s); });
       }, selectors.article);
 
-      // Content extraction
       var extractResult = await page.evaluate(function(articleSel) {
         var c = document.querySelector(articleSel);
         if (!c) return '';
@@ -217,14 +335,17 @@ var FeishuDispatcher = class {
       await browser.close();
       browser = null;
 
-      // Clean code blocks per site rules
+      if (opts.optimize) {
+        extractResult = this._cleanNoise(extractResult, site);
+        extractResult = this._normalizeWhitespace(extractResult);
+      }
+
       var self = this;
       extractResult = extractResult.replace(/\[CODE\]([\s\S]*?)\[\/CODE\]/g, function(m, code) {
         var cleaned = self._cleanCode(code, site);
         return cleaned ? '[CODE]\n' + cleaned + '\n[/CODE]' : '';
       });
 
-      // Parse into blocks
       var blocks = [];
       var regex = /\[IMG:(\d+)\]|\[CODE\]([\s\S]*?)\[\/CODE\]|\[H(\d)\]([^\n]+)/g;
       var lastIdx = 0;
@@ -260,11 +381,14 @@ var FeishuDispatcher = class {
         }
       }
 
-      // Create document
-      var doc = await this.api.createDocWithPermission(title || '复刻文章');
+      if (opts.optimize) {
+        blocks = this._normalizeHeadings(blocks);
+        blocks = this._deduplicateBlocks(blocks);
+      }
+
+      var doc = await this.api.createDocWithPermission(title || '复制文章');
       var docId = doc.document.document_id;
 
-      // Write blocks - interleaved order
       var headingProps = { 1: 'heading1', 2: 'heading2', 3: 'heading3', 4: 'heading4', 5: 'heading5', 6: 'heading6' };
       var imagePlaceholders = [];
       var MAX_BATCH = 50;
@@ -274,9 +398,12 @@ var FeishuDispatcher = class {
         var block = blocks[b];
         var fb = null;
         if (block.type === 'text') {
-          fb = { block_type: 2, text: { elements: [{ text_run: { content: block.content } }], style: {} } };
+          var tc = block.content;
+          if (opts.optimize) tc = this._optimizeContent(tc);
+          fb = { block_type: 2, text: { elements: [{ text_run: { content: tc } }], style: {} } };
         } else if (block.type === 'code') {
-          fb = { block_type: 14, code: { elements: [{ text_run: { content: block.content } }], style: { language: 1 } } };
+          var cl = opts.optimize ? this._detectCodeLang(block.content) : 1;
+          fb = { block_type: 14, code: { elements: [{ text_run: { content: block.content } }], style: { language: cl } } };
         } else if (block.type === 'image') {
           fb = { block_type: 27, image: { image_token: '' } };
         } else if (block.type === 'heading') {
@@ -297,7 +424,6 @@ var FeishuDispatcher = class {
         }
       }
 
-      // Screenshot and fill images
       browser = await pwMod.chromium.launch({ headless: true });
       var filledCount = 0;
       for (var img = 0; img < imagePlaceholders.length && img < imageUrls.length; img++) {
@@ -315,12 +441,12 @@ var FeishuDispatcher = class {
 
       return {
         action: 'replicateArticle',
-        message: '文章已复刻 [' + site + ']: ' + title + ' (' + blocks.length + '块, ' + filledCount + '/' + imageUrls.length + '图)',
+        message: '文章已复制 [' + site + ']: ' + title + ' (' + blocks.length + '块 ' + filledCount + '/' + imageUrls.length + '图)',
         result: { docId: docId, url: doc.document.url, title: title, site: site, totalBlocks: blocks.length, imagesFilled: filledCount }
       };
     } catch (e) {
       if (browser) { try { await browser.close(); } catch (e2) {} }
-      return { action: 'replicateArticle', message: '复刻失败: ' + e.message, result: null };
+      return { action: 'replicateArticle', message: '复制失败: ' + e.message, result: null };
     }
   }
 
@@ -431,7 +557,7 @@ var FeishuDispatcher = class {
       var data = await this.api.getBitableData(appToken, tableId);
       return {
         action: 'readBitable',
-        message: '表格 "' + data.tableName + '" 共' + data.rowCount + '行' + data.fields.length + '列',
+        message: '表格 "' + data.tableName + '" 共 ' + data.rowCount + '行 ' + data.fields.length + '列',
         result: data
       };
     } catch (e) {
@@ -467,7 +593,7 @@ var FeishuDispatcher = class {
     var appToken = parts[0];
     var tableId = parts[1];
     if (!tableId) {
-      return { action: 'addRecord', message: '请指定: 添加记录 <AppToken> <TableId> 字段1=值1 字段2=值2', result: null };
+      return { action: 'addRecord', message: '请指定: 添加记录 <AppToken> <TableId> 字段1=值 字段2=值', result: null };
     }
     var fields = {};
     for (var i = 2; i < parts.length; i++) {
@@ -506,12 +632,15 @@ var FeishuDispatcher = class {
     return {
       action: 'help',
       message: '飞书 API 可执行操作：\n\n' +
+               '智能体:\n' +
+               '  问智能体 <问题>           - 向 Coze 智能体提问\n' +
+               '  调用Coze <问题>           - 同上\n' +
                '文档：\n' +
                '  列出我的文档              - 列出所有云文档\n' +
                '  搜索文档 <关键词>         - 按名称搜索\n' +
                '  创建文档 <标题>           - 创建新文档\n' +
                '  读取文档 <文档ID>         - 获取文档文本\n' +
-               '  复刻文章 <URL>           - 仅截图复刻文章（禁止直接下载，代码块原位保留）\n' +
+               '  复制文章 <URL>           - 仅截图复制文章（禁止直接下载，代码块原位保留）\n' +
                '  插入图片到文档 <ID> <URL> - 仅截图URL插入（禁止直接下载）\n' +
                '多维表格：\n' +
                '  多维表格列表              - 列出所有多维表格\n' +
@@ -521,9 +650,9 @@ var FeishuDispatcher = class {
                'AT=AppToken, TID=TableId（从文件URL获取）\n\n' +
                '可视化：\n' +
                '  可视化 <文档ID或名称>      - 生成可视化报告\n' +
-               '  可视化 <文档> 用 柱状图/折线图 - 指定图表类型\n' +
+               '  可视化 <文档> 用 柱状图 折线图 - 指定图表类型\n' +
                '  可视化 <AT> <TID>          - 多维表格可视化\n' +
-               '  可视化模板                - 列出可用图表类型',
+               '  可视化模板               - 列出可用图表类型',
       result: null
     };
   }
@@ -535,7 +664,7 @@ var FeishuDispatcher = class {
     var tmplMatch = docId.match(/^(.+?)\s+用\s*(.+)$/);
     if (tmplMatch) {
       docId = tmplMatch[1].trim();
-      template = tmplMatch[2].replace(/图|图表$/g, '').trim();
+      template = tmplMatch[2].replace(/图$|图表$/g, '').trim();
     }
 
     if (!docId) {
@@ -587,7 +716,7 @@ var FeishuDispatcher = class {
 
     for (var i = 2; i < parts.length; i++) {
       if (parts[i] === '用' || parts[i] === '模板') {
-        template = parts[i + 1] ? parts[i + 1].replace(/图|图表$/g, '') : 'auto';
+        template = parts[i + 1] ? parts[i + 1].replace(/图$|图表$/g, '') : 'auto';
         break;
       }
     }
