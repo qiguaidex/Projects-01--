@@ -1,0 +1,8 @@
+{
+  "name": "Projects-01-个人助理",
+  "description": "Codex AI 个人助理系统：飞书自动化、Coze 智能体操作、元域AI 生图生视频",
+  "status": "active",
+  "skills": ["阿木-视频制作", "feishu-assistant", "playwright"],
+  "created": "2026-06-04",
+  "updated": "2026-06-08"
+}
