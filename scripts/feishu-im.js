@@ -314,13 +314,167 @@ var FeishuIMClient = class {
   // ======== Multi-bot ========
 
   static get BOTS() { return {
-    '产品视频生成助手':   { appId: 'cli_aa85137b04389bdf', openId: 'ou_55a944477c99201d7fd50f2d232138b8' },
-    '数字人口播助手':     { appId: 'cli_aa8726a32b211ccd' },
-    '动物摆摊视频生成':   { appId: 'cli_aa840d7943f89cb5' },
-    '城市美食地图助手':   { appId: 'cli_aa85162266b9dbd0' },
-    '小红书图文笔记':     { appId: 'cli_aa90c628b88a1bd3' },
-    'DY账号信息分析':     { appId: 'cli_aa966ed93e38dbc2' }
-  };} 
+    '产品视频生成助手':   { appId: 'cli_aa85137b04389bdf', openId: 'ou_55a944477c99201d7fd50f2d232138b8', internalUserId: '7642519949759581145' },
+    '数字人口播助手':     { appId: 'cli_aa8726a32b211ccd', internalUserId: '7641934286949502138' },
+    '动物摆摊视频生成':   { appId: 'cli_aa840d7943f89cb5', internalUserId: '7642240665904172243' },
+    '城市美食地图助手':   { appId: 'cli_aa85162266b9dbd0', internalUserId: '7642514285356141499' },
+    '小红书图文笔记':     { appId: 'cli_aa90c628b88a1bd3', internalUserId: '7645557687391898594' },
+    'DY账号信息分析':     { appId: 'cli_aa966ed93e38dbc2', internalUserId: '7646218011061373900' }
+  };
+
+  // ======== 浏览器 @mention 方法 ========
+
+  async browserSend(botName, text) {
+    if (!globalThis._page) throw new Error('浏览器未启动，请先说「登录飞书」');
+    var bot = FeishuIMClient.BOTS[botName];
+    if (!bot || !bot.internalUserId) throw new Error('未找到机器人: ' + botName + '。可用: ' + Object.keys(FeishuIMClient.BOTS).join(', '));
+    var page = globalThis._page;
+
+    // 重试最多 3 次
+    for (var attempt = 0; attempt < 3; attempt++) {
+      try {
+        var inputEl = await page.$('[contenteditable="true"]');
+        if (!inputEl) throw new Error('未找到输入框');
+        await inputEl.click();
+        await page.waitForTimeout(300);
+        await page.keyboard.press('Control+a');
+        await page.keyboard.press('Backspace');
+        await page.waitForTimeout(300);
+        await page.keyboard.type('@' + botName);
+        await page.waitForTimeout(1500);
+
+        // 尝试点击补全建议
+        var suggestion = await page.$('.mention-suggestion.active');
+        if (!suggestion) {
+          // 再等一下
+          await page.waitForTimeout(1000);
+          suggestion = await page.$('.mention-suggestion.active');
+        }
+        if (!suggestion) throw new Error('补全建议未出现');
+
+        await suggestion.click();
+        await page.waitForTimeout(500);
+
+        if (text) {
+          await page.keyboard.type(' ' + text);
+          await page.waitForTimeout(200);
+        }
+
+        // 记录发送前最新消息的数量
+        this._sentTimeMs = Date.now();
+
+        await page.keyboard.press('Enter');
+        await page.waitForTimeout(1500);
+
+        // 验证 @mention 是否解析成功
+        var selfMsgs = await page.$$('.message-self');
+        var lastSelf = selfMsgs[selfMsgs.length - 1];
+        if (lastSelf) {
+          var userId = await lastSelf.$eval('[class*="mention"]', el => el.getAttribute('data-lark-user-id')).catch(() => null);
+          if (!userId) {
+            if (attempt < 2) { nodeRepl.write('[Browser] @' + botName + ' 未解析，重试 ' + (attempt + 2) + '/3'); continue; }
+            throw new Error('@' + botName + ' 三次尝试均未正确解析');
+          }
+          nodeRepl.write('[Browser] @' + botName + ' 已发送');
+        }
+        return { success: true, botName: botName, sentAt: this._sentTimeMs };
+      } catch (e) {
+        if (attempt >= 2) throw new Error('@' + botName + ' 发送失败（重试3次）: ' + e.message);
+        nodeRepl.write('[Browser] 重试 ' + (attempt + 2) + '/3: ' + e.message);
+        await page.waitForTimeout(500);
+      }
+    }
+    throw new Error('@' + botName + ' 发送失败');
+  }
+
+  async browserWaitReply(botName, timeoutMs) {
+    timeoutMs = timeoutMs || 60000;
+    if (!globalThis._page) throw new Error('浏览器未启动');
+    var page = globalThis._page;
+    var startTime = Date.now();
+    var sentTime = this._sentTimeMs || 0;
+    var loadingRetries = 0;
+    var lastText = '';
+    nodeRepl.write('[Browser] 等待 ' + botName + ' 回复...');
+
+    return new Promise(function(resolve) {
+      async function check() {
+        if (Date.now() - startTime > timeoutMs) {
+          return resolve({ text: lastText || null, timeout: true });
+        }
+        try {
+          var msgs = await page.$$('.message-item');
+          // 从后往前找 bot 回复
+          for (var i = msgs.length - 1; i >= 0; i--) {
+            var msg = msgs[i];
+            var cls = await msg.evaluate(el => el.className);
+            // 跳过自己发的消息
+            if (cls.includes('message-self')) continue;
+
+            var text = await msg.evaluate(el => el.textContent?.trim() || '');
+            if (!text || text.length < 5) continue;
+
+            // 必须包含 bot 名
+            if (!text.includes(botName)) continue;
+
+            // 排除系统消息
+            if (/安全登录|账号安全|云文档|Maptable|开发者小助手|管理员小助手/.test(text)) continue;
+
+            // 尝试从消息文本中提取时间戳，只取发送时间后的消息
+            var timeMatch = text.match(/(\d{2}:\d{2})/);
+            if (timeMatch && sentTime > 0) {
+              // 用日期拼时间做粗略比较（同一天内）
+              var msgTimeStr = timeMatch[1];
+              var now = new Date();
+              var msgDate = new Date(now.getFullYear(), now.getMonth(), now.getDate(),
+                parseInt(msgTimeStr.split(':')[0]), parseInt(msgTimeStr.split(':')[1]));
+              if (msgDate.getTime() < sentTime - 60000) continue; // 比发送时间早 1 分钟以上，跳过
+            }
+
+            // 提取纯文本：去掉时间戳、bot 名、标签
+            var cleanText = text
+              .replace(/^.*?\d{2}:\d{2}/, '')
+              .replace(botName, '')
+              .replace(/机器人|智能体|展开\d*\s*条回复/g, '')
+              .replace(/回复\s*.*?:/g, '')
+              .trim();
+
+            // 跳过太短或"正在加载"的
+            if (cleanText.length < 10 || /正在加载/.test(cleanText)) {
+              lastText = cleanText;
+              loadingRetries++;
+              if (loadingRetries > 15) {
+                return resolve({ text: cleanText, timeout: false, partial: true });
+              }
+              setTimeout(check, 2000);
+              return;
+            }
+
+            nodeRepl.write('[Browser] ' + botName + ' 已回复 (' + cleanText.length + ' 字)');
+            return resolve({ text: cleanText, timeout: false });
+          }
+          setTimeout(check, 1500);
+        } catch (e) {
+          nodeRepl.write('[Browser] 轮询异常: ' + e.message);
+          setTimeout(check, 1500);
+        }
+      }
+      check();
+    });
+  }
+
+  async browserChat(botName, question, opts) {
+    opts = opts || {};
+    var timeout = opts.timeout || 60000;
+    try {
+      await this.browserSend(botName, question);
+      var reply = await this.browserWaitReply(botName, timeout);
+      if (reply.timeout) return { success: false, question: question, answer: null, error: '超时' };
+      return { success: true, question: question, answer: reply.text };
+    } catch (e) {
+      return { success: false, question: question, answer: null, error: e.message };
+    }
+  }} 
 
   setAgent(nameOrAppId) {
     var bots = FeishuIMClient.BOTS;

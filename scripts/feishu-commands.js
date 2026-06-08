@@ -15,14 +15,18 @@ var FeishuDispatcher = class {
     var cmd = command.trim();
     var m;
 
-    // -- 问智能体 / 调用 Coze / @智能体 --
+    // -- 问智能体 / 调用 Coze / @智能体 (支持提取 bot 名字) --
     m = cmd.match(/(问智能体|问Coze|问coze|调用智能体|调用Coze|调用coze|@智能体|@Coze|小助手)\s*[：:]?\s*(.+)/i);
     if (m) {
-      return this._handleAskAgent(m[2].trim());
+      return this._handleAskAgent(null, m[2].trim());
     }
-    m = cmd.match(/^(.+)@(智能体|Coze|小助手)$/i) || cmd.match(/^(.+)\s+@(智能体|Coze|小助手)$/i);
+    m = cmd.match(/^(问|叫|帮我问|找|问问|咨询)\s*(.+)/i);
     if (m) {
-      return this._handleAskAgent(m[1].trim());
+      return this._handleAskAgent(null, m[2].trim());
+    }
+    m = cmd.match(/^(.+)\s*@\s*(.+)$/i);
+    if (m) {
+      return this._handleAskAgent(m[2].trim(), m[1].trim());
     }
 
     // -- Replicate article (Playwright screenshot ONLY, interleaved blocks) --
@@ -144,39 +148,69 @@ var FeishuDispatcher = class {
   // Agent Interaction
   // ==========================================
 
-  async _handleAskAgent(question) {
+  async _handleAskAgent(botName, question) {
     var im = globalThis.feishuIM;
     if (!im) {
       return {
         action: 'askAgent',
-        message: 'IM 客户端未初始化。请先完成 OAuth 授权：\n' +
-                 '  1. await oauthClient.authorizeAndSave()\n' +
-                 '  2. 重新 await initFeishu()\n' +
-                 '  3. 再试',
+        message: 'IM 客户端未初始化。请先说「初始化飞书」。',
+        result: null
+      };
+    }
+
+    // 从问题文本中提取 bot 名字（如果没显式传入）
+    if (!botName && question) {
+      var botList = im.constructor.BOTS;
+      for (var name in botList) {
+        if (question.startsWith(name)) {
+          botName = name;
+          question = question.substring(name.length).trim();
+          break;
+        }
+      }
+    }
+    // 没匹配到 bot 名，用默认
+    if (!botName) {
+      botName = im.agentName || '产品视频生成助手';
+    }
+
+    // 优先用浏览器方式（用户身份 @mention）
+    try {
+      var hasBrowser = !!(globalThis._page);
+      if (hasBrowser) {
+        var result = await im.browserChat(botName, question, { timeout: 90000 });
+        if (result.success) {
+          return {
+            action: 'askAgent',
+            message: '「' + botName + '」回复:\n' + result.answer,
+            result: result
+          };
+        }
+        return {
+          action: 'askAgent',
+          message: '「' + botName + '」未回复: ' + (result.error || '超时'),
+          result: result
+        };
+      }
+    } catch (e) {}
+
+    // 回退到 Open API（桥接机器人，仅支持有 openId 的 bot）
+    im.setAgent(botName);
+    if (!im.agentOpenId) {
+      return {
+        action: 'askAgent',
+        message: '浏览器未启动（请先说「登录飞书」），且 ' + botName + ' 无 openId，无法通过 API 发送。',
         result: null
       };
     }
     try {
       var result = await im.chat(question, { timeout: 90000 });
       if (result.success) {
-        return {
-          action: 'askAgent',
-          message: '智能体回复:\n' + result.answer,
-          result: result
-        };
-      } else {
-        return {
-          action: 'askAgent',
-          message: '智能体未回复: ' + (result.error || '超时'),
-          result: result
-        };
+        return { action: 'askAgent', message: '「' + botName + '」回复:\n' + result.answer, result: result };
       }
+      return { action: 'askAgent', message: '「' + botName + '」未回复: ' + (result.error || '超时'), result: result };
     } catch (e) {
-      return {
-        action: 'askAgent',
-        message: '智能体调用失败: ' + e.message,
-        result: null
-      };
+      return { action: 'askAgent', message: '调用失败: ' + e.message, result: null };
     }
   }
 
